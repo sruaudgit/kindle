@@ -36,8 +36,29 @@ end
 function Pop3:init()
 	logger.info("Pop3 fetcher init")
 
-    self.config = LuaSettings:open( "./pop3_cfg.lua")
+    local config_names = { "pop3_cfg.lua", "config.lua" }
+    local config_dirs = { ".", "./settings", DataStorage:getSettingsDir() }
+    if self.path then table.insert(config_dirs, self.path) end
+
+    local config_path
+    for _, dir in ipairs(config_dirs) do
+        for _, name in ipairs(config_names) do
+            local path = dir .. "/" .. name
+            local f = io.open(path, "r")
+            if f then
+                f:close()
+                config_path = path
+                break
+            end
+        end
+        if config_path then break end
+    end
+    config_path = config_path or "./pop3_cfg.lua"
+    logger.info("Pop3 fetcher config file "..config_path)
+
+    self.config = LuaSettings:open(config_path)
     if next(self.config.data) == nil then
+        logger.warn("Pop3 fetcher config is empty, using defaults")
         self.updated = true -- first run, force flush
     end
     self.pop3_server = self.config:readSetting("pop3_server", self.pop3_server)
@@ -103,19 +124,73 @@ function Pop3:base64_decode(data)
     end))
 end
 
+-- Decode RFC 2047 encoded-words (e.g. =?UTF-8?Q?...?= or =?UTF-8?B?...?=)
+function Pop3:decode_mime_words(text)
+    if not text then return text end
+    text = text:gsub("(%?=)%s+(=%?)", "%1%2")
+    return (text:gsub("=%?([^%?]+)%?([BbQq])%?([^%?]*)%?=", function(_charset, encoding, encoded)
+        if encoding:upper() == "B" then
+            return self:base64_decode(encoded)
+        end
+        local decoded = encoded:gsub("_", " ")
+        return (decoded:gsub("=(%x%x)", function(hex)
+            return string.char(tonumber(hex, 16))
+        end))
+    end))
+end
+
+-- Sanitize an attachment filename before saving it to the filesystem
+function Pop3:sanitize_filename(filename)
+    if not filename then return filename end
+    filename = filename:match("^%s*(.-)%s*$")
+    filename = self:decode_mime_words(filename)
+    filename = filename:match("^%s*(.-)%s*$")
+    filename = filename:match("([^/\\]+)$") or filename
+    filename = filename:gsub('[%c<>:"/\\|%?%*]', "_")
+    filename = filename:match("^%s*(.-)%s*$")
+    if filename == "" or filename:match("^%.+$") then
+        filename = "attachment"
+    end
+    return filename
+end
+
 -- Parse email to extract attachments
 
 
+-- Read a line from the socket, raising an error with the underlying cause
+function Pop3:recv(conn, pattern, context)
+    local data, err, partial = conn:receive(pattern)
+    if not data then
+        error((context or "receive") .. " failed: " .. tostring(err or partial))
+    end
+    return data
+end
+
 -- Main function
 function Pop3:main()
+    local ok, err = pcall(function() self:fetch() end)
+    if not ok then
+        logger.warn("Pop3 fetcher failed: "..tostring(err))
+        UIManager:show(InfoMessage:new{
+            text = _("Pop3 fetch failed: ") .. tostring(err),
+            timeout = 5,
+        },"fast")
+        UIManager:forceRePaint()
+    end
+end
+
+function Pop3:fetch()
     logger.info("Pop3 fetcher main")
     self:create_save_dir()
 
     -- Step 1: Create TCP connection
-    logger.info("Pop3 fetcher connect")
-    local tcp = socket.tcp()
-    tcp:connect(self.pop3_server, self.pop3_port)
-    if not tcp then error("Failed to connect to POP3 server") end
+    local server = tostring(self.pop3_server)
+    logger.info("Pop3 fetcher connect to "..server..":"..tostring(self.pop3_port))
+    local tcp, tcp_err = socket.tcp()
+    if not tcp then error("Failed to create socket: "..tostring(tcp_err)) end
+    tcp:settimeout(15)
+    local connected, connect_err = tcp:connect(server, self.pop3_port)
+    if not connected then error("Failed to connect to "..server..":"..tostring(self.pop3_port).." ("..tostring(connect_err)..")") end
     logger.info("Pop3 fetcher connect ok")
 
     -- Step 2: Wrap with SSL/TLS
@@ -123,24 +198,26 @@ function Pop3:main()
         mode = "client",
         protocol = "tlsv1_2",  -- Use modern TLS
         verify = "none",       -- Kindle may lack CA certs; disable verification
-        options = "all"
+        options = "all",
     }
     logger.info("Pop3 fetcher wrapping ssl")
     local ssl_conn, err = ssl.wrap(tcp, params)
-    if not ssl_conn then error("SSL wrap failed: "..err) end
-    logger.info("Pop3 fetcher handshake ssl")
-    ssl_conn:dohandshake()  -- Perform SSL handshake
+    if not ssl_conn then error("SSL wrap failed: "..tostring(err)) end
 
-    ssl_conn:settimeout(10)  -- Set timeout for read operations
+    ssl_conn:settimeout(15)  -- Set timeout for handshake and read operations
+    if ssl_conn.sni then ssl_conn:sni(self.pop3_server) end  -- SNI, required by many providers
+    logger.info("Pop3 fetcher handshake ssl")
+    local hs_ok, hs_err = ssl_conn:dohandshake()  -- Perform SSL handshake
+    if not hs_ok then error("SSL handshake failed: "..tostring(hs_err)) end
 
     -- Step 3: Authenticate with POP3
-    local response = ssl_conn:receive()  -- Read server greeting
+    local response = self:recv(ssl_conn, "*l", "greeting")  -- Read server greeting
     logger.info("Pop3 fetcher "..response)
     ssl_conn:send("USER "..self.username.."\r\n")
-    response = ssl_conn:receive()
+    response = self:recv(ssl_conn, "*l", "USER")
     logger.info("Pop3 fetcher USER "..response)
     ssl_conn:send("PASS "..self.password.."\r\n")
-    response = ssl_conn:receive()
+    response = self:recv(ssl_conn, "*l", "PASS")
     logger.info("Pop3 fetcher PASS "..response)
     if not response:match("+OK") then error("Authentication failed: "..response) end
 
@@ -148,7 +225,7 @@ function Pop3:main()
     ssl_conn:send("LIST\r\n")
     local msg_count = 0
     while true do
-        local line = ssl_conn:receive("*l")
+        local line = self:recv(ssl_conn, "*l", "LIST")
         logger.info("Pop3 fetcher LIST '"..line.."'")
 
         if line == "." then -- Check for a line containing only a dot, possibly with whitespace
@@ -177,7 +254,7 @@ function Pop3:main()
 
         -- Read email content line by line and write to temp file
         while true do
-            local line = ssl_conn:receive("*l")
+            local line = self:recv(ssl_conn, "*l", "RETR")
             if line == "." then -- Check for a line containing only a dot, possibly with whitespace
                 break
             end
@@ -192,7 +269,7 @@ function Pop3:main()
         os.remove(temp_email_filepath)
 
         ssl_conn:send("DELE "..msg_id.."\r\n")
-        response = ssl_conn:receive()
+        response = self:recv(ssl_conn, "*l", "DELE")
         logger.info("Pop3 fetcher DELE "..response) 
     end
 
@@ -226,6 +303,7 @@ function Pop3:parse_attachments_from_file(filepath)
 
     logger.info("Pop3 fetcher parse_attachments_from_file looking for boundary ")
     for line in file:lines() do
+        line = line:gsub("\r$", "")
 
         if not boundary then
             -- Try to find the boundary in the headers
@@ -253,9 +331,9 @@ function Pop3:parse_attachments_from_file(filepath)
             if current_part_headers["Content-Transfer-Encoding"] and current_part_headers["Content-Disposition"] then
                 attachment_encoding = current_part_headers["Content-Transfer-Encoding"]:lower()
                 -- Extract filename from potentially multi-line Content-Disposition
-                local filename_match = current_part_headers["Content-Disposition"]:match('filename="(.-)"')
+                local filename_match = current_part_headers["Content-Disposition"]:match('filename="(.-)"') or current_part_headers["Content-Disposition"]:match('filename=([^;]+)')
                 if filename_match then
-                    attachment_filename = filename_match
+                    attachment_filename = self:sanitize_filename(filename_match)
                     in_attachment_data = true
                     local path = self.save_dir .. "/" .. attachment_filename
                     output_file = io.open(path, "wb")
@@ -280,14 +358,16 @@ function Pop3:parse_attachments_from_file(filepath)
             output_file:write(self:base64_decode(line))
         else
             -- Store headers for the current part, handling multi-line headers
-            local header_key_match = line:match("^(.-):")
-            if header_key_match then
-                last_header_key = header_key_match
-                current_part_headers[last_header_key] = line:match(":%s*(.*)")
-                logger.info("Pop3 fetcher parse_attachments_from_file header "..header_key_match.." = "..current_part_headers[last_header_key])
-            elseif last_header_key and line:match("^%s") then -- Continuation of previous header
+            if last_header_key and line:match("^[ \t]") then -- Continuation of previous header
                 current_part_headers[last_header_key] = current_part_headers[last_header_key] .. " " .. line:match("^%s*(.*)")
                 logger.info("Pop3 fetcher parse_attachments_from_file continued header "..last_header_key.." = "..current_part_headers[last_header_key])
+            else
+                local header_key_match = line:match("^(.-):")
+                if header_key_match then
+                    last_header_key = header_key_match
+                    current_part_headers[last_header_key] = line:match(":%s*(.*)")
+                    logger.info("Pop3 fetcher parse_attachments_from_file header "..header_key_match.." = "..current_part_headers[last_header_key])
+                end
             end
         end
     end
